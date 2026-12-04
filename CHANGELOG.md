@@ -9,6 +9,17 @@
 - Format : une section par version, la plus récente en tête ; détails dans les notes de version
 - Version du workspace : `Cargo.toml` racine (`[workspace.package]`)
 
+## Non publié
+
+<!-- @id changelog.non-publie -->
+<!-- @role release -->
+<!-- @do describe_unreleased_changes -->
+
+### Ajouté
+
+- central-remote : rotation signée de la clé d'un appareil appairé (`GET`/`POST /api/bridge/appareil/rotation`, demande `MRA1` propre à Central, requête signée par l'ancienne clé) ; l'ancienne clé est révoquée, aucun nouvel appairage (A-031)
+- Application mobile : à la régénération d'identité, rotation auprès du COG d'appairage avant confirmation ; repli sur un nouvel appairage si l'ancienne clé est illisible ou si le COG refuse
+
 ## 0.9.0-beta.1 — 2026-10-25 (beta de recette)
 
 <!-- @id changelog.0-9-0-beta-1 -->

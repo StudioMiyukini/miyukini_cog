@@ -715,6 +715,61 @@ impl PairingManager {
         Ok(true)
     }
 
+    /// Rotation signée (A-031) : la clé épinglée `ancienne_hex` d'un appareil
+    /// appairé est remplacée par `nouvelle`, et l'ancienne est révoquée. Les
+    /// preuves (possession de la nouvelle, autorisation de l'ancienne, requête
+    /// signée par l'ancienne) sont vérifiées par l'appelant
+    /// ([`crate::identite::AutoriteAppareils::accepter_rotation`]).
+    ///
+    /// Refus : ancienne clé inconnue ou nouvelle clé invalide
+    /// ([`PairingError::InvalidIdentityKey`]), nouvelle clé déjà épinglée
+    /// ([`PairingError::KeyInUse`]), présentée par une demande d'appairage en
+    /// attente ([`PairingError::PendingConflict`]) ou révoquée
+    /// ([`PairingError::KeyRevoked`]). La liste blanche est persistée **avant**
+    /// tout changement en mémoire : en cas d'échec d'écriture rien ne change
+    /// (l'ancienne clé reste valide, l'appareil peut réessayer).
+    pub fn rotate_device_key(&self, ancienne_hex: &str, nouvelle: &[u8; 32]) -> Result<PairedDevice, PairingError> {
+        let nouvelle_hex = hex::encode(nouvelle);
+        parse_identity_key_hex(&nouvelle_hex).map_err(|_| PairingError::InvalidIdentityKey)?;
+        // Ordre des verrous : `pending`, `whitelist`, puis `revocations`.
+        let mut book = self.pending.lock().map_err(|_| PairingError::Unavailable)?;
+        book.purge(self.config.pending_ttl);
+        if book.entries.values().any(|e| e.key_hex == nouvelle_hex) {
+            return Err(PairingError::PendingConflict);
+        }
+        let mut whitelist = self.whitelist.lock().map_err(|_| PairingError::Unavailable)?;
+        if self.is_key_revoked(&nouvelle_hex) {
+            return Err(PairingError::KeyRevoked);
+        }
+        if whitelist.values().any(|d| d.e2e_identity_key == nouvelle_hex) {
+            return Err(PairingError::KeyInUse);
+        }
+        let device_id = whitelist
+            .values()
+            .find(|d| !ancienne_hex.is_empty() && d.e2e_identity_key == ancienne_hex)
+            .map(|d| d.device_id.clone())
+            .ok_or(PairingError::InvalidIdentityKey)?;
+        let mut futur = whitelist.clone();
+        let appareil = futur.get_mut(&device_id).ok_or(PairingError::Unavailable)?;
+        appareil.e2e_identity_key = nouvelle_hex;
+        appareil.last_seen = now_secs();
+        let appareil = appareil.clone();
+        self.persist(&futur)?;
+        *whitelist = futur;
+        // L'ancienne clé ne vaut plus rien : absente de la liste blanche
+        // (durable), et inscrite à la liste de révocation, qui refuse aussi son
+        // ré-appairage — celle-ci est en mémoire : après un redémarrage, seule
+        // une approbation de l'administrateur pourrait la ré-appairer.
+        if let Ok(ancienne) = parse_identity_key_hex(ancienne_hex) {
+            if let Ok(mut revocations) = self.revocations.lock() {
+                if let Some(liste) = revocations.as_mut() {
+                    liste.revoquer(CibleRevocation::appareil(&ancienne));
+                }
+            }
+        }
+        Ok(appareil)
+    }
+
     // ── Révocation (EX-14) ──────────────────────────────────────────────
 
     /// Active la liste de révocation du COG `cog` (appelé au démarrage du
@@ -1298,6 +1353,103 @@ mod tests {
         assert!(!mgr.is_whitelisted("dev-2"), "révocation persistée");
         let p = mgr.device_for_identity_key(&key_hex).unwrap();
         assert!(p.paired_at > 0);
+    }
+
+    #[test]
+    fn key_rotation_persists_and_revokes_old_key() {
+        let path = tmp_store();
+        let nouvelle = E2eIdentity::generate().public_key_bytes();
+        let nouvelle_hex = hex::encode(nouvelle);
+        let (ancienne_hex, autre_hex);
+        {
+            let mgr = PairingManager::open(PairingConfig::default(), path.clone()).unwrap();
+            mgr.activer_revocations(CogId::new(&miyusceau::cog_id_depuis_cle(&[5; 32])).unwrap()).unwrap();
+            let (d, _, code) = commit_and_reveal(&mgr, "dev-1", IP_A);
+            ancienne_hex = d.key_hex;
+            mgr.approve_device_for("dev-1", &code, Some("profil-1")).unwrap();
+            let (d2, _, code2) = commit_and_reveal(&mgr, "dev-2", IP_B);
+            autre_hex = d2.key_hex;
+            mgr.approve_device("dev-2", &code2).unwrap();
+
+            // Refus : ancienne clé inconnue, nouvelle clé d'un autre appareil, clé faible.
+            let inconnue = hex::encode(E2eIdentity::generate().public_key_bytes());
+            assert_eq!(mgr.rotate_device_key(&inconnue, &nouvelle).unwrap_err(), PairingError::InvalidIdentityKey);
+            assert_eq!(mgr.rotate_device_key("", &nouvelle).unwrap_err(), PairingError::InvalidIdentityKey);
+            let autre = parse_identity_key_hex(&autre_hex).unwrap();
+            assert_eq!(mgr.rotate_device_key(&ancienne_hex, &autre).unwrap_err(), PairingError::KeyInUse);
+            assert_eq!(mgr.rotate_device_key(&ancienne_hex, &[0; 32]).unwrap_err(), PairingError::InvalidIdentityKey);
+            assert!(mgr.is_paired_with_key("dev-1", &ancienne_hex));
+
+            let d = mgr.rotate_device_key(&ancienne_hex, &nouvelle).unwrap();
+            assert_eq!((d.device_id.as_str(), d.profile_id.as_deref()), ("dev-1", Some("profil-1")));
+            assert!(mgr.is_paired_with_key("dev-1", &nouvelle_hex));
+            assert!(!mgr.is_paired_with_key("dev-1", &ancienne_hex));
+            assert!(mgr.is_key_revoked(&ancienne_hex));
+            assert!(!mgr.is_key_revoked(&nouvelle_hex));
+            // Une clé remplacée ne revient pas : ni par rotation, ni comme cible.
+            let ancienne = parse_identity_key_hex(&ancienne_hex).unwrap();
+            assert_eq!(mgr.rotate_device_key(&autre_hex, &ancienne).unwrap_err(), PairingError::KeyRevoked);
+            assert_eq!(mgr.rotate_device_key(&ancienne_hex, &ancienne).unwrap_err(), PairingError::KeyRevoked);
+        }
+        let mgr = PairingManager::open(PairingConfig::default(), path).unwrap();
+        assert!(mgr.is_paired_with_key("dev-1", &nouvelle_hex), "rotation persistée");
+        assert!(mgr.device_for_identity_key(&ancienne_hex).is_none());
+        assert!(mgr.is_paired_with_key("dev-2", &autre_hex));
+    }
+
+    #[test]
+    fn same_key_is_never_pinned_by_two_devices() {
+        let mgr = PairingManager::new();
+        let (d, _, code) = commit_and_reveal(&mgr, "dev-a", IP_A);
+        mgr.approve_device("dev-a", &code).unwrap();
+        // Une demande d'appairage ne peut pas présenter une clé déjà en attente
+        // ou épinglée sous un autre identifiant.
+        assert_eq!(commit(&mgr, "dev-b", &d, IP_A).unwrap_err(), PairingError::KeyInUse);
+
+        // Rotation vers une clé présentée par une demande en attente : refusée,
+        // sinon l'approbation de cette demande épinglerait la clé deux fois.
+        let (attente, _, code) = commit_and_reveal(&mgr, "dev-c", IP_B);
+        let cle_attente = parse_identity_key_hex(&attente.key_hex).unwrap();
+        assert_eq!(mgr.rotate_device_key(&d.key_hex, &cle_attente).unwrap_err(), PairingError::PendingConflict);
+        mgr.approve_device("dev-c", &code).unwrap();
+        assert_eq!(mgr.rotate_device_key(&d.key_hex, &cle_attente).unwrap_err(), PairingError::KeyInUse);
+
+        // Demande refusée : sa clé redevient libre pour une rotation, et une
+        // nouvelle demande d'appairage avec cette clé est alors refusée.
+        let (autre, _, _) = commit_and_reveal(&mgr, "dev-d", IP_B);
+        assert!(mgr.reject_device("dev-d"));
+        let libre = parse_identity_key_hex(&autre.key_hex).unwrap();
+        mgr.rotate_device_key(&d.key_hex, &libre).unwrap();
+        assert!(mgr.is_paired_with_key("dev-a", &autre.key_hex));
+        assert_eq!(commit(&mgr, "dev-d", &autre, IP_B).unwrap_err(), PairingError::KeyInUse);
+    }
+
+    #[test]
+    fn key_rotation_changes_nothing_when_store_is_unwritable() {
+        let path = tmp_store();
+        let dossier = path.parent().unwrap().to_path_buf();
+        let mgr = PairingManager::open(PairingConfig::default(), path.clone()).unwrap();
+        mgr.activer_revocations(CogId::new(&miyusceau::cog_id_depuis_cle(&[5; 32])).unwrap()).unwrap();
+        let (d, _, code) = commit_and_reveal(&mgr, "dev-1", IP_A);
+        mgr.approve_device("dev-1", &code).unwrap();
+        let nouvelle = E2eIdentity::generate().public_key_bytes();
+
+        // Le dossier du magasin devient un fichier : toute écriture échoue,
+        // quels que soient les droits du compte.
+        std::fs::remove_dir_all(&dossier).unwrap();
+        std::fs::write(&dossier, b"").unwrap();
+        let resultat = mgr.rotate_device_key(&d.key_hex, &nouvelle);
+        assert!(matches!(resultat, Err(PairingError::Persistence(_))), "{resultat:?}");
+        assert!(mgr.is_paired_with_key("dev-1", &d.key_hex), "ancienne clé toujours épinglée");
+        assert!(!mgr.is_key_revoked(&d.key_hex), "ancienne clé non révoquée");
+        assert!(mgr.device_for_identity_key(&hex::encode(nouvelle)).is_none());
+
+        // Une fois l'écriture possible, la même rotation réussit et persiste.
+        std::fs::remove_file(&dossier).unwrap();
+        mgr.rotate_device_key(&d.key_hex, &nouvelle).unwrap();
+        assert!(mgr.is_key_revoked(&d.key_hex));
+        let relu = PairingManager::open(PairingConfig::default(), path).unwrap();
+        assert!(relu.is_paired_with_key("dev-1", &hex::encode(nouvelle)));
     }
 
     #[test]

@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod identite;
 pub mod pairing;
+pub mod rotation;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Commandes envoyées par le client (navigateur ou mobile) vers Central

@@ -13,6 +13,8 @@
 //! | défi | `POST /api/bridge/defi` | aucune (défi à usage unique, 60 s) | [`DefiResponse`] |
 //! | visa | `POST /api/bridge/visa` | `MiyuPasseport` + `X-Miyu-PoP` | [`VisaResponse`] |
 //! | requête | `POST /api/bridge/validate`, `GET /ws`… | `MiyuVisa` + `X-Miyu-PoP` (défi neuf) | selon le point d'accès |
+//! | rotation | `GET /api/bridge/appareil/rotation` | aucune | [`RotationContexte`] |
+//! | rotation | `POST /api/bridge/appareil/rotation` | requête signée par l'**ancienne** clé (usage [`USAGE_ROTATION`]) | [`RotationResponse`] |
 //!
 //! Format des en-têtes et de la preuve : `miyauth::http`. Audience unique :
 //! [`AUDIENCE`]. Les titres et défis sont en base64 URL sans remplissage.
@@ -36,6 +38,41 @@ pub const VISA_ENDPOINT: &str = "/api/bridge/visa";
 pub const VALIDATE_ENDPOINT: &str = "/api/bridge/validate";
 /// WebSocket de pilotage (visa + preuve de possession à l'ouverture).
 pub const WS_ENDPOINT: &str = "/ws";
+/// Usage (séparation de domaine) des requêtes signées de rotation de clé d'appareil.
+pub const USAGE_ROTATION: &str = "central-remote/rotation";
+/// Rotation de la clé d'un appareil appairé (`GET` : contexte à signer ;
+/// `POST` : demande `MRA1` ([`crate::rotation`]), requête signée par l'ancienne clé).
+pub const ROTATION_ENDPOINT: &str = "/api/bridge/appareil/rotation";
+/// Format de transport attendu des demandes de rotation.
+pub const FORMAT_ROTATION: &str = "MRA1";
+/// Statut d'une rotation acceptée.
+pub const STATUS_ROTATION_OK: &str = "rotated";
+
+/// Contexte public d'une rotation : ce que l'appareil doit signer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotationContexte {
+    /// `cog_id` à lier dans la demande.
+    pub cog_id: String,
+    /// Format de la demande ([`FORMAT_ROTATION`]).
+    pub format: String,
+}
+
+/// Corps de la demande de rotation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotationRequest {
+    /// Demande `MRA1` ([`crate::rotation`], base64 URL, 204 octets) : nouvelle
+    /// clé (possession) autorisée par l'ancienne.
+    pub demande: String,
+}
+
+/// Rotation acceptée : la nouvelle clé remplace l'ancienne, qui est révoquée.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotationResponse {
+    /// Toujours [`STATUS_ROTATION_OK`] (les refus sont des statuts HTTP).
+    pub status: String,
+    /// `cog_id` du COG.
+    pub cog_id: String,
+}
 
 /// Passeport d'appareil émis par le COG.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

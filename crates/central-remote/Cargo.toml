@@ -24,6 +24,8 @@ hkdf = "0.12"
 miyauth = { path = "../miyauth", features = ["http"] }
 miyusceau = { path = "../miyusceau" }
 miyuracine = { path = "../miyuracine" }
+# Rotation de clé d'appareil (MLA2) : vérification stricte des deux signatures.
+ed25519-dalek = "2"
 # E2E mobile ↔ COG v2 (R-023) : réutilise le protocole du bridge, aucune
 # primitive dupliquée ici (C-24) ; zeroize pour les secrets (C-25) ;
 # thiserror pour les erreurs typées (C-11).
