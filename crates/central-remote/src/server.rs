@@ -86,10 +86,13 @@
 
 use crate::bridge::RemoteBridge;
 use crate::e2e::{load_or_create_cog_identity, E2eSessionStore, DEFAULT_IDENTITY_FILE};
-use crate::identite::{texte_role, AccesAppareil, AutoriteAppareils, FICHIER_CLE_EMISSION_DEFAUT};
+use crate::identite::{
+    texte_role, AccesAppareil, AutoriteAppareils, RefusRotationAppareil, FICHIER_CLE_EMISSION_DEFAUT,
+};
 use crate::paired_store::DEFAULT_PAIRED_DEVICES_FILE;
 use crate::pairing::{mask_device_id, PairingConfig, PairingError, PairingManager, DEFAULT_PENDING_TTL};
 use crate::protocol::identite::{
+    RotationContexte, RotationResponse, FORMAT_ROTATION, ROTATION_ENDPOINT, STATUS_ROTATION_OK,
     DefiResponse, PasseportResponse, ValidateResponse, VisaResponse, DEFI_ENDPOINT,
     PASSEPORT_ENDPOINT, VALIDATE_ENDPOINT, VISA_ENDPOINT, WS_ENDPOINT,
 };
@@ -311,6 +314,13 @@ fn build_router(state: ServerState, cors: Option<CorsLayer>) -> Router {
         .route(
             VALIDATE_ENDPOINT,
             post(handle_bridge_validate).layer(DefaultBodyLimit::max(TITRE_MAX_BODY)),
+        )
+        // Rotation signée d'une clé d'appareil (A-031).
+        .route(
+            ROTATION_ENDPOINT,
+            get(handle_bridge_rotation_contexte)
+                .post(handle_bridge_rotation)
+                .layer(DefaultBodyLimit::max(TITRE_MAX_BODY)),
         )
         // Appairage mobile (COG Bridge)
         .route(
@@ -637,6 +647,74 @@ async fn handle_bridge_passeport(
             .into_response()
         }
         Err(e) => refus_reply("passeport", &e),
+    }
+}
+
+/// GET /api/bridge/appareil/rotation — `cog_id` à lier dans une demande de
+/// rotation (public : aucune donnée d'appareil).
+async fn handle_bridge_rotation_contexte(
+    State(state): State<ServerState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Response {
+    if !state.bridge_limiter.check(peer.ip().to_canonical()) {
+        return too_many();
+    }
+    Json(RotationContexte {
+        cog_id: state.autorite.cog().to_string(),
+        format: FORMAT_ROTATION.into(),
+    })
+    .into_response()
+}
+
+/// POST /api/bridge/appareil/rotation — remplace la clé épinglée d'un appareil
+/// appairé (requête signée par l'ancienne clé, demande `MRA1`).
+/// L'ancienne clé est révoquée ; aucun nouvel appairage n'est nécessaire.
+async fn handle_bridge_rotation(
+    State(state): State<ServerState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !state.bridge_limiter.check(peer.ip().to_canonical()) {
+        return too_many();
+    }
+    let entetes = match EntetesSignees::analyser(
+        entete(&headers, ENTETE_SIGNATAIRE),
+        entete(&headers, ENTETE_HORODATAGE),
+        entete(&headers, ENTETE_NONCE),
+        entete(&headers, ENTETE_SIGNATURE),
+    ) {
+        Ok(e) => e,
+        Err(e) => return refus_reply("rotation", &e),
+    };
+    match state.autorite.accepter_rotation(&entetes, &body, maintenant_unix()) {
+        Ok(appareil) => {
+            info!("CentralRemote: clé d'appareil remplacée ({})", mask_device_id(&appareil.device_id));
+            Json(RotationResponse {
+                status: STATUS_ROTATION_OK.into(),
+                cog_id: state.autorite.cog().to_string(),
+            })
+            .into_response()
+        }
+        Err(RefusRotationAppareil::Requete(e)) => refus_reply("rotation", &e),
+        Err(e) => {
+            warn!("CentralRemote rotation refusée: {e}");
+            let (code, statut) = match &e {
+                RefusRotationAppareil::Demande(_) => (StatusCode::BAD_REQUEST, "invalid_rotation"),
+                RefusRotationAppareil::Appairage(
+                    PairingError::KeyInUse | PairingError::KeyRevoked | PairingError::PendingConflict,
+                ) => (StatusCode::CONFLICT, "key_unusable"),
+                // Ancienne clé retirée entre le contrôle du signataire et le remplacement.
+                RefusRotationAppareil::Appairage(PairingError::InvalidIdentityKey) => {
+                    (StatusCode::UNAUTHORIZED, "unauthorized")
+                }
+                // Persistance, verrou : rien n'a changé, l'appareil peut réessayer.
+                RefusRotationAppareil::Appairage(_) | RefusRotationAppareil::Requete(_) => {
+                    (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+                }
+            };
+            (code, Json(serde_json::json!({ "status": statut }))).into_response()
+        }
     }
 }
 
@@ -1457,6 +1535,233 @@ mod tests {
         let pop2 = pop(&state, &cle, "GET", WS_ENDPOINT).await;
         let (st, _) = call(app_for(state.clone(), PEER_LAN), req_ws(WS_ENDPOINT, &auth, &pop2)).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+
+    // ── Rotation signée de la clé d'appareil (A-031) ────────────────────────
+
+    use central_remote_protocol::identite::USAGE_ROTATION;
+
+    fn graine(identite: &E2eIdentity) -> [u8; 32] {
+        *identite.secret_bytes()
+    }
+
+    /// Requête de rotation `ancienne` → `nouvelle`, signée par `signataire`.
+    fn req_rotation(
+        state: &ServerState,
+        signataire: &E2eIdentity,
+        ancienne: &E2eIdentity,
+        nouvelle: &E2eIdentity,
+        pas_apres: u64,
+    ) -> axum::http::Request<Body> {
+        let demande =
+            crate::rotation::tests::demande(state.autorite.cog(), &graine(nouvelle), &graine(ancienne), pas_apres);
+        req_rotation_corps(signataire, serde_json::json!({ "demande": demande.encoder() }).to_string())
+    }
+
+    fn req_rotation_corps(signataire: &E2eIdentity, corps: String) -> axum::http::Request<Body> {
+        let cle = CleSignature::depuis_graine(&graine(signataire));
+        let e = signer_requete(&cle, USAGE_ROTATION, "POST", ROTATION_ENDPOINT, corps.as_bytes(), maintenant_unix());
+        let mut b = axum::http::Request::builder().method("POST").uri(ROTATION_ENDPOINT);
+        for (k, v) in e.en_entetes() {
+            b = b.header(k, v);
+        }
+        b.body(Body::from(corps)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rotation_replaces_key_without_new_pairing() {
+        let (state, _tx, _) = test_state();
+        let (ancienne, cle_ancienne) = appareil_appaire(&state, "device-rot-01", Some("profil-1"));
+        let p = passeport(&state, &cle_ancienne).await;
+        let auth = autorisation_visa(&state, &cle_ancienne).await;
+        let nouvelle = E2eIdentity::generate();
+        let cle_nouvelle = CleSignature::depuis_graine(&graine(&nouvelle));
+
+        // Contexte public : le cog_id à signer.
+        let (st, corps) = call(
+            app_for(state.clone(), PEER_LAN),
+            axum::http::Request::builder().uri(ROTATION_ENDPOINT).body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let ctx: RotationContexte = serde_json::from_str(&corps).unwrap();
+        assert_eq!(ctx.cog_id, state.autorite.cog().to_string());
+        assert_eq!(ctx.format, "MRA1");
+
+        let (st, corps) = call(
+            app_for(state.clone(), PEER_LAN),
+            req_rotation(&state, &ancienne, &ancienne, &nouvelle, maintenant_unix() + 120),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{corps}");
+        assert_eq!(serde_json::from_str::<RotationResponse>(&corps).unwrap().status, STATUS_ROTATION_OK);
+
+        // Même appareil (identifiant, profil), nouvelle clé épinglée.
+        let d = state.pairing.device_for_identity_key(&hex::encode(nouvelle.public_key_bytes())).unwrap();
+        assert_eq!(d.device_id, "device-rot-01");
+        assert_eq!(d.profile_id.as_deref(), Some("profil-1"));
+        assert!(state.pairing.device_for_identity_key(&hex::encode(ancienne.public_key_bytes())).is_none());
+        assert!(state.pairing.is_key_revoked(&hex::encode(ancienne.public_key_bytes())));
+
+        // La nouvelle clé obtient passeport et visa sans appairage.
+        let p2 = passeport(&state, &cle_nouvelle).await;
+        let (st, _) = visa(&state, &cle_nouvelle, &p2).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // L'ancienne clé ne vaut plus rien : passeport, visa et titres déjà émis.
+        let (st, _) = call(app_for(state.clone(), PEER_LAN), req_passeport(&cle_ancienne)).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let (st, _) = visa(&state, &cle_ancienne, &p).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "passeport de l'ancienne clé accepté");
+        let pop1 = pop(&state, &cle_ancienne, "POST", VALIDATE_ENDPOINT).await;
+        let (st, _) =
+            call(app_for(state.clone(), PEER_LAN), req_titre("POST", VALIDATE_ENDPOINT, &auth, &pop1)).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "visa de l'ancienne clé accepté");
+
+        // Seconde rotation par l'ancienne clé (vers une autre clé) : refusée.
+        let (st, _) = call(
+            app_for(state.clone(), PEER_LAN),
+            req_rotation(&state, &ancienne, &ancienne, &E2eIdentity::generate(), maintenant_unix() + 120),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn rotation_refusals_change_nothing() {
+        let (state, _tx, _) = test_state();
+        let (ancienne, cle_ancienne) = appareil_appaire(&state, "device-rot-02", None);
+        let (autre, _) = appareil_appaire(&state, "device-rot-03", None);
+        let nouvelle = E2eIdentity::generate();
+        let t = maintenant_unix();
+        let intrus = E2eIdentity::generate();
+
+        // Signataire non appairé (même avec une demande valide pour lui-même).
+        let (st, _) = call(app_for(state.clone(), PEER_LAN), req_rotation(&state, &intrus, &intrus, &nouvelle, t + 120)).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        // Appareil appairé qui tente de remplacer la clé d'un autre appareil.
+        let (st, _) = call(app_for(state.clone(), PEER_LAN), req_rotation(&state, &autre, &ancienne, &nouvelle, t + 120)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        // Nouvelle clé déjà épinglée par un autre appareil.
+        let (st, _) = call(app_for(state.clone(), PEER_LAN), req_rotation(&state, &ancienne, &ancienne, &autre, t + 120)).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        // Échéance passée ou trop lointaine.
+        for pas_apres in [t - 5, t + 3600] {
+            let (st, _) =
+                call(app_for(state.clone(), PEER_LAN), req_rotation(&state, &ancienne, &ancienne, &nouvelle, pas_apres)).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+        }
+        // Demande pour un autre COG.
+        let ailleurs = miyauth::CogId::new(&miyusceau::cog_id_depuis_cle(&[7; 32])).unwrap();
+        let d = crate::rotation::tests::demande(&ailleurs, &graine(&nouvelle), &graine(&ancienne), t + 120);
+        let corps = serde_json::json!({ "demande": d.encoder() }).to_string();
+        let (st, _) = call(app_for(state.clone(), PEER_LAN), req_rotation_corps(&ancienne, corps)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        // Forme tronquée (possession seule), corps non JSON.
+        let d = crate::rotation::tests::demande(state.autorite.cog(), &graine(&nouvelle), &graine(&ancienne), t + 120);
+        let simple = miyauth::http::b64_encoder(&b64_decoder(&d.encoder()).unwrap()[..108]);
+        for corps in [serde_json::json!({ "demande": simple }).to_string(), "MRA1".to_string()] {
+            let (st, _) = call(app_for(state.clone(), PEER_LAN), req_rotation_corps(&ancienne, corps)).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+        }
+        // Sans en-têtes de signature.
+        let (st, _) = call(
+            app_for(state.clone(), PEER_LAN),
+            post_json(ROTATION_ENDPOINT, serde_json::json!({ "demande": d.encoder() }).to_string()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        // Usage d'une autre route (signature de demande de passeport rejouée ici).
+        let corps = serde_json::json!({ "demande": d.encoder() }).to_string();
+        let e = signer_requete(&cle_ancienne, USAGE_PASSEPORT, "POST", ROTATION_ENDPOINT, corps.as_bytes(), t);
+        let mut b = axum::http::Request::builder().method("POST").uri(ROTATION_ENDPOINT);
+        for (k, v) in e.en_entetes() {
+            b = b.header(k, v);
+        }
+        let (st, _) = call(app_for(state.clone(), PEER_LAN), b.body(Body::from(corps)).unwrap()).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // Nouvelle clé présentée par une demande d'appairage en attente : conflit, pas une panne.
+        let (attente, _) = commit_reveal(&state, "device-rot-05");
+        let (st, corps) =
+            call(app_for(state.clone(), PEER_LAN), req_rotation(&state, &ancienne, &ancienne, &attente, t + 120)).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{corps}");
+        assert!(corps.contains("key_unusable"));
+
+        // Rien n'a changé : l'ancienne clé est toujours celle de l'appareil.
+        let d = state.pairing.device_for_identity_key(&hex::encode(ancienne.public_key_bytes())).unwrap();
+        assert_eq!(d.device_id, "device-rot-02");
+        assert!(state.pairing.device_for_identity_key(&hex::encode(nouvelle.public_key_bytes())).is_none());
+        let (st, _) = call(app_for(state.clone(), PEER_LAN), req_passeport(&cle_ancienne)).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn rotation_request_cannot_be_replayed() {
+        let (state, _tx, _) = test_state();
+        let (ancienne, _) = appareil_appaire(&state, "device-rot-04", None);
+        let nouvelle = E2eIdentity::generate();
+        let d = crate::rotation::tests::demande(
+            state.autorite.cog(),
+            &graine(&nouvelle),
+            &graine(&ancienne),
+            maintenant_unix() + 120,
+        );
+        let corps = serde_json::json!({ "demande": d.encoder() }).to_string();
+        let cle = CleSignature::depuis_graine(&graine(&ancienne));
+        let e = signer_requete(&cle, USAGE_ROTATION, "POST", ROTATION_ENDPOINT, corps.as_bytes(), maintenant_unix());
+        let requete = || {
+            let mut b = axum::http::Request::builder().method("POST").uri(ROTATION_ENDPOINT);
+            for (k, v) in e.en_entetes() {
+                b = b.header(k, v);
+            }
+            b.body(Body::from(corps.clone())).unwrap()
+        };
+        let (st, _) = call(app_for(state.clone(), PEER_LAN), requete()).await;
+        assert_eq!(st, StatusCode::OK);
+        // Rejeu de la requête exacte : l'ancienne clé n'est plus appairée.
+        let (st, _) = call(app_for(state.clone(), PEER_LAN), requete()).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        // Un appareil dont la clé a été remplacée ne peut pas ré-appairer l'ancienne.
+        assert!(state.pairing.is_key_revoked(&hex::encode(ancienne.public_key_bytes())));
+    }
+
+    #[tokio::test]
+    async fn rotation_nonce_is_single_use_even_when_request_is_refused() {
+        let (state, _tx, _) = test_state();
+        let (ancienne, cle_ancienne) = appareil_appaire(&state, "device-rot-06", None);
+        let (autre, _) = appareil_appaire(&state, "device-rot-07", None);
+        // Demande refusée après authentification (nouvelle clé déjà épinglée) :
+        // l'appareil reste appairé avec son ancienne clé.
+        let d = crate::rotation::tests::demande(
+            state.autorite.cog(),
+            &graine(&autre),
+            &graine(&ancienne),
+            maintenant_unix() + 120,
+        );
+        let corps = serde_json::json!({ "demande": d.encoder() }).to_string();
+        let e = signer_requete(&cle_ancienne, USAGE_ROTATION, "POST", ROTATION_ENDPOINT, corps.as_bytes(), maintenant_unix());
+        let requete = || {
+            let mut b = axum::http::Request::builder().method("POST").uri(ROTATION_ENDPOINT);
+            for (k, v) in e.en_entetes() {
+                b = b.header(k, v);
+            }
+            b.body(Body::from(corps.clone())).unwrap()
+        };
+        let (st, _) = call(app_for(state.clone(), PEER_LAN), requete()).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert!(state.pairing.device_for_identity_key(&hex::encode(ancienne.public_key_bytes())).is_some());
+        // Rejeu de la requête exacte : le signataire est toujours appairé, seul
+        // le nonce déjà consommé la fait refuser.
+        let (st, _) = call(app_for(state.clone(), PEER_LAN), requete()).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "nonce rejoué accepté");
+        // Une requête neuve du même appareil passe toujours le contrôle du nonce.
+        let (st, _) = call(
+            app_for(state.clone(), PEER_LAN),
+            req_rotation(&state, &ancienne, &ancienne, &autre, maintenant_unix() + 120),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

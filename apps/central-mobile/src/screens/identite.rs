@@ -12,15 +12,24 @@
 //!      directement (MiyuCloud révoque l'ancienne) ;
 //!    - sinon : la demande de liaison est affichée, à coller depuis un appareil
 //!      de confiance (profil MiyuCloud → « Lier un nouvel appareil »).
-//! 3. Confirmer : la nouvelle clé remplace l'ancienne ; la connexion au COG
-//!    est oubliée et un nouvel appairage (approuvé sur Central Desktop, où
-//!    l'ancienne clé est à révoquer) est demandé.
+//! 3. Confirmer : d'abord la rotation auprès du COG d'appairage (A-031 :
+//!    requête signée par l'ancienne clé ; Central épingle la nouvelle et
+//!    révoque l'ancienne), puis la nouvelle clé remplace l'ancienne.
+//!    - rotation acceptée (y compris lors d'une tentative dont la réponse
+//!      s'est perdue) : la connexion sauvegardée reste valable ; « Annuler »
+//!      est alors désactivé (l'ancienne clé est révoquée) ;
+//!    - refus définitif (ancienne clé illisible ou inconnue du COG, nouvelle
+//!      clé inutilisable, COG sans rotation) : la connexion est oubliée et un
+//!      nouvel appairage (approuvé sur Central Desktop, où l'ancienne clé est
+//!      à révoquer) est demandé ;
+//!    - doute (COG injoignable, panne) : **rien n'est confirmé**, on réessaie ;
+//!      un bouton permet de forcer le ré-appairage si le COG a disparu.
 //!
 //! La logique (stockage, signatures, requêtes) est dans [`crate::identite`].
 
 use dioxus::prelude::*;
 
-use crate::identite::{self as id, ModeLiaison, StockageIdentite};
+use crate::identite::{self as id, IssueRotation, ModeLiaison, StockageIdentite};
 use crate::state::{AppScreen, AppState};
 
 fn maintenant() -> u64 {
@@ -41,6 +50,11 @@ pub fn IdentiteScreen() -> Element {
     let mut demande = use_signal(String::new);
     let mut url = use_signal(String::new);
     let mut occupe = use_signal(|| false);
+    // Central a déjà épinglé la nouvelle clé : abandonner l'effacerait alors
+    // que l'ancienne est révoquée.
+    let mut rotation_acceptee = use_signal(|| false);
+    // La rotation n'a pas pu être tranchée : proposer le ré-appairage forcé.
+    let mut rotation_incertaine = use_signal(|| false);
 
     let mode_courant = *mode.read();
     let texte_mode = match mode_courant {
@@ -116,23 +130,62 @@ pub fn IdentiteScreen() -> Element {
                 style: BOUTON,
                 disabled: *occupe.read() || mode_courant.is_none(),
                 onclick: move |_| {
-                    match id::confirmer(&StockageIdentite::plateforme()) {
-                        Ok(()) => {
-                            // Le COG ne connaît pas encore la nouvelle clé : nouvel
-                            // appairage (Central Desktop), l'ancienne y est à révoquer.
-                            let _ = crate::platform::clear_connection();
-                            state.write().saved_connection = None;
-                            state.write().screen = AppScreen::Pairing;
+                    let connexion = state.read().saved_connection.clone();
+                    occupe.set(true);
+                    spawn(async move {
+                        // Avant de confirmer (l'ancienne clé doit encore signer) :
+                        // rotation auprès du COG d'appairage.
+                        let issue = match &connexion {
+                            Some(c) => roter_central(&c.host, c.port).await,
+                            None => IssueRotation::Refusee("Aucun COG appairé.".into()),
+                        };
+                        match issue {
+                            IssueRotation::Acceptee => {
+                                rotation_acceptee.set(true);
+                                rotation_incertaine.set(false);
+                                match id::confirmer(&StockageIdentite::plateforme()) {
+                                    // Central a épinglé la nouvelle clé et révoqué
+                                    // l'ancienne : la connexion sauvegardée reste valable.
+                                    Ok(()) => {
+                                        mode.set(None);
+                                        state.write().screen = AppScreen::Connexion;
+                                    }
+                                    Err(e) => message.set(format!(
+                                        "Le COG Host a adopté la nouvelle clé, mais son installation a échoué ({e}). Appuyez de nouveau sur « 3. Confirmer »."
+                                    )),
+                                }
+                            }
+                            // Refus définitif : le COG ne connaîtra pas la nouvelle
+                            // clé ; nouvel appairage (l'ancienne y est à révoquer).
+                            IssueRotation::Refusee(_) => confirmer_et_reappairer(state, message),
+                            // Doute : rien n'est confirmé, l'utilisateur réessaie.
+                            IssueRotation::Incertaine(e) => {
+                                rotation_incertaine.set(true);
+                                message.set(e);
+                            }
                         }
-                        Err(e) => message.set(e),
-                    }
+                        occupe.set(false);
+                    });
                 },
-                "3. Confirmer et ré-appairer"
+                "3. Confirmer"
+            }
+
+            p { style: "font-size: 12px; color: #888; max-width: 320px; text-align: center;",
+                "Le COG Host adopte la nouvelle clé sans nouvel appairage si l'ancienne peut la signer ; s'il la refuse, l'appareil est à ré-appairer."
+            }
+
+            if *rotation_incertaine.read() && !*rotation_acceptee.read() {
+                button {
+                    style: BOUTON_SECONDAIRE,
+                    disabled: *occupe.read(),
+                    onclick: move |_| confirmer_et_reappairer(state, message),
+                    "COG Host définitivement injoignable : confirmer et ré-appairer"
+                }
             }
 
             button {
                 style: BOUTON_SECONDAIRE,
-                disabled: *occupe.read(),
+                disabled: *occupe.read() || *rotation_acceptee.read(),
                 onclick: move |_| {
                     match id::abandonner(&StockageIdentite::plateforme()) {
                         Ok(()) => {
@@ -154,6 +207,33 @@ pub fn IdentiteScreen() -> Element {
                 p { style: "font-size: 13px; color: #e0e0e0; max-width: 320px; text-align: center;", "{message}" }
             }
         }
+    }
+}
+
+/// Rotation auprès de Central (COG d'appairage) : la nouvelle clé remplace
+/// l'ancienne sans nouvel appairage.
+async fn roter_central(hote: &str, port: u16) -> IssueRotation {
+    let regeneration = match id::preparer(&StockageIdentite::plateforme()) {
+        Ok(r) => r,
+        Err(e) => return IssueRotation::Incertaine(e),
+    };
+    match id::base_central(hote, port) {
+        Ok(base) => id::rotation_central(&base, &regeneration, maintenant()).await,
+        Err(e) => IssueRotation::Refusee(e),
+    }
+}
+
+/// Le COG ne connaît pas la nouvelle clé : elle devient l'identité, la
+/// connexion est oubliée et un nouvel appairage est demandé (Central Desktop,
+/// où l'ancienne clé est à révoquer).
+fn confirmer_et_reappairer(mut state: Signal<AppState>, mut message: Signal<String>) {
+    match id::confirmer(&StockageIdentite::plateforme()) {
+        Ok(()) => {
+            let _ = crate::platform::clear_connection();
+            state.write().saved_connection = None;
+            state.write().screen = AppScreen::Pairing;
+        }
+        Err(e) => message.set(e),
     }
 }
 

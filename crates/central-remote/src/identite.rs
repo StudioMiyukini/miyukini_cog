@@ -75,8 +75,11 @@
 //! blanche persistée (révocation durable, y compris après redémarrage).
 
 use crate::pairing::{PairedDevice, PairingManager};
+use crate::pairing::PairingError;
+use crate::rotation::{DemandeRotation, RefusRotation};
 use central_remote_protocol::identite::{
-    AUDIENCE, PASSEPORT_ENDPOINT, PORTEE_PILOTAGE, USAGE_PASSEPORT,
+    RotationRequest, AUDIENCE, PASSEPORT_ENDPOINT, PORTEE_PILOTAGE, ROTATION_ENDPOINT, USAGE_PASSEPORT,
+    USAGE_ROTATION,
 };
 use hkdf::Hkdf;
 use miyauth::http::{
@@ -107,6 +110,27 @@ pub const DUREE_PASSEPORT_APPAREIL_SECS: u64 = 24 * 3600;
 pub const SEL_TITULAIRE: &[u8] = b"miyukini/central-remote/titulaire/v1";
 /// Dossier (à côté de la clé d'émission) des défis et nonces persistants.
 pub const DOSSIER_ETAT_DEFAUT: &str = "central-remote-etat";
+
+/// Refus d'une rotation de clé d'appareil (une variante par étape).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RefusRotationAppareil {
+    /// Requête non authentifiée par l'ancienne clé (signataire, horodatage,
+    /// signature, rejeu).
+    #[error("requête de rotation refusée : {0}")]
+    Requete(RefusHttp),
+    /// Demande `MRA1` invalide.
+    #[error("{0}")]
+    Demande(#[from] RefusRotation),
+    /// Liste blanche : nouvelle clé déjà utilisée ou révoquée, persistance impossible.
+    #[error("rotation impossible : {0}")]
+    Appairage(#[from] PairingError),
+}
+
+impl From<RefusHttp> for RefusRotationAppareil {
+    fn from(e: RefusHttp) -> Self {
+        Self::Requete(e)
+    }
+}
 
 /// Chaîne racine → clés d'usage (A-024) : racine connue, mode strict.
 #[derive(Debug)]
@@ -460,6 +484,34 @@ impl AutoriteAppareils {
             },
         )?;
         Ok((passeport, pas_apres))
+    }
+
+    /// Rotation signée de la clé d'un appareil appairé (A-031) : requête
+    /// signée par l'**ancienne** clé (usage [`USAGE_ROTATION`], `POST`
+    /// [`ROTATION_ENDPOINT`]) dont le corps `{"demande": "<MRA1>"}` porte la
+    /// nouvelle clé, sa preuve de possession et l'autorisation de l'ancienne.
+    ///
+    /// Ordre des contrôles : signataire appairé et non révoqué, horodatage,
+    /// signature de la requête et nonce (usage unique), puis demande `MRA1`
+    /// (COG de Central, échéance ≤ 5 min, deux signatures), ancienne clé de la
+    /// demande = signataire, enfin remplacement dans la liste blanche et
+    /// révocation de l'ancienne clé.
+    pub fn accepter_rotation(
+        &self,
+        entetes: &EntetesSignees,
+        corps: &[u8],
+        maintenant: u64,
+    ) -> Result<PairedDevice, RefusRotationAppareil> {
+        self.controler_demande_passeport(entetes, maintenant)?;
+        verifier_requete_signee(entetes, USAGE_ROTATION, "POST", ROTATION_ENDPOINT, corps, &self.nonces, maintenant)?;
+        let requete: RotationRequest =
+            serde_json::from_slice(corps).map_err(|_| RefusRotationAppareil::Demande(RefusRotation::Format))?;
+        let demande = DemandeRotation::decoder(&requete.demande)?;
+        demande.verifier(&self.cog, maintenant)?;
+        if demande.ancienne != entetes.signataire {
+            return Err(RefusRotationAppareil::Demande(RefusRotation::Signature));
+        }
+        Ok(self.pairing.rotate_device_key(&hex::encode(demande.ancienne), &demande.nouvelle)?)
     }
 
     fn appareil_de(&self, cle: &[u8; 32]) -> Result<PairedDevice, RefusHttp> {
